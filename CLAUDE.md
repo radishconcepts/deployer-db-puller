@@ -5,8 +5,8 @@ Private Composer package (`radishconcepts/deployer-db-puller`) that adds a Deplo
 strip personal data, so non-production copies stay GDPR-safe.
 
 - Repo: `git@github.com:radishconcepts/deployer-db-puller.git` (branch `main`)
-- Current release: **v1.0.0**
-- Requires: PHP `^8.1`, `deployer/deployer ^7`, and WP-CLI as `wp` on both source host and locally.
+- Current release: see `git tag --sort=-v:refname`
+- Requires: PHP `^8.1`, `deployer/deployer ^7`, and WP-CLI 2 or 3 as `wp` on both source host and locally.
 - This is a **library**: it has no own `vendor/`. It is exercised from a consuming project
   (e.g. kinderfondsmamas, mdlfonds.nl) that installs it via the VCS repo.
 
@@ -84,6 +84,15 @@ set( 'local/wp', 'wp' );  // local WP-CLI binary
 4. **Remote relies on `wp-cli.yml` being deployed to the server** (it sets `path: app/www`). A real
    incident: mdlfonds failed with "This does not seem to be a WordPress installation" purely because
    `wp-cli.yml` was not yet on prod. See candidate improvement #1 to make this robust.
+
+5. **WP-CLI 2 and 3 are both supported, detected per side.** Build remote commands with the result of
+   `pull_db_remote_wp()` and local ones with `pull_db_local_wp()`, never with a bare `{{bin/wp}}` or
+   `{{local/wp}}`. For 3+ they add `PULL_DB_WP_AUTOLOAD_GUARD` through `--exec`. The guard captures the
+   autoloaders in `before_wp_config_load`, because the phar registers its Composer autoloader after
+   `--exec` has run.
+
+6. **Keep `set -o pipefail` on the export and import pipes.** Without it, `gzip` hides a failed
+   `wp db export` and the task imports an empty dump.
 
 ## Candidate improvements (not done)
 

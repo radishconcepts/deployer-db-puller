@@ -16,7 +16,7 @@ The destination is **always** the local environment, so production can never be 
 
 - PHP 8.1+
 - Deployer 7
-- WP-CLI available as `wp` on both the source host and locally
+- WP-CLI 2 or 3 available as `wp` on both the source host and locally (the two sides may differ)
 
 ## Installation
 
@@ -94,6 +94,20 @@ set( 'local/wp', 'wp' );
 
 > Note: use the global `wp`, not `vendor/bin/wp`. When a project itself requires `wp-cli/wp-cli`,
 > the vendored binary's fallback autoloader collides and core commands fail to register.
+
+### WP-CLI 2 and 3
+
+The task runs `wp --version` on each side. WP-CLI 2 gets the plain commands. WP-CLI 3 gets two
+additions:
+
+- An `--exec` snippet that makes WP-CLI load its own classes first. Without it, a project that loads
+  `vendor/autoload.php` in `wp-config.php` and has `wp-cli/wp-cli` 2.x in `vendor` fails with
+  `Cannot redeclare interface Mustache_Loader`.
+- Locally, a temporary directory with links to the MySQL client when its path contains a space (as
+  with Laravel Herd), because WP-CLI 3 does not quote that path.
+
+This only covers the commands `pull:db` runs. Other WP-CLI 3 calls on the same project, such as cron
+jobs, still need `wp-cli/wp-cli` 2.x out of the production `vendor`.
 
 Kept users keep their original (production) password hash; set a local one with
 `wp user update <id> --user_pass=...` if you do not know it.

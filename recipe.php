@@ -80,18 +80,21 @@ task( 'pull:db', function () {
 	$categories = pull_db_ask_categories();
 	$mode       = pull_db_ask_mode( $categories );
 
+	// Both sides can run a different WP-CLI major, so each gets its own command prefix.
+	$remoteWp = pull_db_remote_wp();
+	$localWp  = pull_db_local_wp();
+
 	// Multisite only: offer to pull a single subsite instead of the whole network.
-	$remoteIsMultisite = trim( (string) run( "cd {{current_path}} && {{bin/wp}} config get MULTISITE 2>/dev/null || true" ) ) !== '';
+	$remoteIsMultisite = trim( (string) run( "cd {{current_path}} && $remoteWp config get MULTISITE 2>/dev/null || true" ) ) !== '';
 	$siteId            = pull_db_ask_site_id( $remoteIsMultisite );
 
-	$localWp    = get( 'local/wp' );
 	$keepUsers  = (array) get( 'sanitize/keep_users' );
 	$remoteDump = parse( '{{db_dump/remote}}' );
 	$localDump  = parse( '{{db_dump/local}}' );
 
 	// Resolve the from/to URLs automatically (wp-config-local.php is gitignored, so never hardcode).
 	// The local target is resolved from config too, so it works even when the local DB is still empty.
-	$fromUrl = trim( (string) run( "cd {{current_path}} && {{bin/wp}} option get home" ) );
+	$fromUrl = trim( (string) run( "cd {{current_path}} && $remoteWp option get home" ) );
 	$toUrl   = pull_db_local_url( $localWp );
 
 	info( "Source ($source): <comment>$fromUrl</comment>" );
@@ -119,7 +122,7 @@ task( 'pull:db', function () {
 	$sitePattern = '';
 	$siteTables  = [];
 	if ( $siteId !== '' ) {
-		[ $sitePattern, $siteTables ] = pull_db_site_tables( $siteId );
+		[ $sitePattern, $siteTables ] = pull_db_site_tables( $siteId, $remoteWp );
 		if ( $siteTables === [] ) {
 			throw new \RuntimeException(
 				"No tables found for site ID $siteId (pattern '$sitePattern') on '$source'. The main site "
@@ -139,7 +142,7 @@ task( 'pull:db', function () {
 			writeln( "  1. Export on '$source':  {{bin/wp}} db export -$charsetFlag | gzip > {{db_dump/remote}}" );
 		}
 		writeln( "  2. Download dump to:     {{db_dump/local}}" );
-		writeln( "  3. Import locally:       $localWp db import -$charsetFlag" );
+		writeln( "  3. Import locally:       {{local/wp}} db import -$charsetFlag" );
 		writeln( "  4. Search-replace:       $fromUrl -> $toUrl --all-tables$networkFlag" );
 		if ( $isMultisite ) {
 			$fromHost = (string) parse_url( $fromUrl, PHP_URL_HOST );
@@ -159,9 +162,10 @@ task( 'pull:db', function () {
 	}
 
 	try {
-		// 1. Export + gzip on the source host.
+		// 1. Export + gzip on the source host. pipefail: otherwise gzip's exit code hides a failed
+		// export and we would import an empty dump.
 		writeln( ' - Exporting remote database' );
-		run( "cd {{current_path}} && {{bin/wp}} db export -$exportTablesFlag$charsetFlag | gzip > $remoteDump", [ 'timeout' => $dbTimeout ] );
+		run( "set -o pipefail; cd {{current_path}} && $remoteWp db export -$exportTablesFlag$charsetFlag | gzip > $remoteDump", [ 'timeout' => $dbTimeout ] );
 
 		// 2. Download the dump to the local tmp dir (rsync won't create the target dir itself).
 		writeln( ' - Downloading dump' );
@@ -174,7 +178,7 @@ task( 'pull:db', function () {
 
 	// 4. Import into the local database.
 	writeln( ' - Importing into local database' );
-	runLocally( "gunzip -c $localDump | $localWp db import -$charsetFlag", [ 'timeout' => $dbTimeout ] );
+	runLocally( "set -o pipefail; gunzip -c $localDump | $localWp db import -$charsetFlag", [ 'timeout' => $dbTimeout ] );
 	runLocally( "rm -f $localDump" );
 
 	// 5. Search-replace the URLs (works for single-site and multisite).
@@ -209,6 +213,100 @@ task( 'pull:db', function () {
 } );
 // This task orchestrates the source host and local commands itself; do not run it implicitly on all hosts.
 task( 'pull:db' )->limit( 1 );
+
+/**
+ * PHP passed to WP-CLI 3+ through --exec, so it keeps loading its own classes.
+ *
+ * A project that loads its Composer autoloader in wp-config.php and has wp-cli/wp-cli 2.x in vendor
+ * puts that autoloader in front of WP-CLI's own. WP-CLI 3 then asks for Mustache\Loader, gets the
+ * Mustache 2 file and dies with "Cannot redeclare interface Mustache_Loader". This remembers the
+ * autoloaders from right before wp-config.php loads (WP-CLI registers its own after --exec runs) and
+ * puts them first again for WP-CLI's own namespaces.
+ * It travels on the command line because this package is not installed on the source host.
+ */
+const PULL_DB_WP_AUTOLOAD_GUARD = <<<'PHP'
+$own = [];
+$guard = static function ( $class ) use ( &$own ) {
+	if ( ! preg_match( '/^(Mustache|WP_CLI|cli)\\\\/', $class ) ) {
+		return;
+	}
+	foreach ( $own as $load ) {
+		$load( $class );
+		if ( class_exists( $class, false ) || interface_exists( $class, false ) || trait_exists( $class, false ) ) {
+			return;
+		}
+	}
+};
+$first = static function () use ( $guard ) {
+	spl_autoload_unregister( $guard );
+	spl_autoload_register( $guard, true, true );
+};
+WP_CLI::add_hook( 'before_wp_config_load', static function () use ( &$own ) {
+	$own = spl_autoload_functions();
+} );
+WP_CLI::add_hook( 'after_wp_config_load', $first );
+WP_CLI::add_hook( 'after_wp_load', $first );
+PHP;
+
+/** MySQL client binaries WP-CLI looks up in PATH. */
+const PULL_DB_MYSQL_BINARIES = [ 'mysql', 'mysqldump', 'mariadb', 'mariadb-dump' ];
+
+/** WP-CLI command prefix for the source host. */
+function pull_db_remote_wp(): string
+{
+	$version = (string) run( 'cd {{current_path}} && {{bin/wp}} --version' );
+
+	return parse( '{{bin/wp}}' ) . pull_db_wp_flags( $version );
+}
+
+/** WP-CLI command prefix for the local environment. */
+function pull_db_local_wp(): string
+{
+	$wp    = parse( '{{local/wp}}' );
+	$flags = pull_db_wp_flags( (string) runLocally( "$wp --version" ) );
+
+	return $flags === '' ? $wp : pull_db_mysql_path_prefix() . $wp . $flags;
+}
+
+/** Extra flags for this WP-CLI version: the autoload guard from 3.0 on, nothing for 2.x. */
+function pull_db_wp_flags( string $versionOutput ): string
+{
+	$isV3 = preg_match( '/WP-CLI (\d+)\./', $versionOutput, $m ) && (int) $m[1] >= 3;
+
+	return $isV3 ? ' --exec=' . escapeshellarg( PULL_DB_WP_AUTOLOAD_GUARD ) : '';
+}
+
+/**
+ * WP-CLI 3 puts the full path of the MySQL client in its shell commands without quoting it, which
+ * breaks on a path with a space (Laravel Herd: "~/Library/Application Support/Herd/bin"). Link those
+ * binaries from a temporary directory and return a `PATH=... ` prefix, or '' when not needed.
+ */
+function pull_db_mysql_path_prefix(): string
+{
+	$links = [];
+	foreach ( PULL_DB_MYSQL_BINARIES as $name ) {
+		$binary = trim( (string) runLocally( "command -v $name || true" ) );
+		if ( preg_match( '/\s/', $binary ) ) {
+			$links[ $name ] = $binary;
+		}
+	}
+	if ( $links === [] ) {
+		return '';
+	}
+
+	$dir = trim( (string) runLocally( 'mktemp -d' ) );
+	register_shutdown_function( static function () use ( $dir, $links ): void {
+		foreach ( array_keys( $links ) as $name ) {
+			@unlink( "$dir/$name" );
+		}
+		@rmdir( $dir );
+	} );
+	foreach ( $links as $name => $binary ) {
+		runLocally( 'ln -s ' . escapeshellarg( $binary ) . ' ' . escapeshellarg( "$dir/$name" ) );
+	}
+
+	return 'PATH=' . escapeshellarg( $dir ) . ':"$PATH" ';
+}
 
 /** Display labels for the category slugs; unknown slugs fall back to ucfirst(). Slugs stay lowercase. */
 const PULL_DB_CATEGORY_LABELS = [
@@ -326,14 +424,14 @@ function pull_db_ask_site_id( bool $remoteIsMultisite ): string
  *
  * @return array{0: string, 1: list<string>}
  */
-function pull_db_site_tables( string $siteId ): array
+function pull_db_site_tables( string $siteId, string $remoteWp ): array
 {
-	$prefix  = trim( (string) run( "cd {{current_path}} && {{bin/wp}} config get table_prefix" ) );
+	$prefix  = trim( (string) run( "cd {{current_path}} && $remoteWp config get table_prefix" ) );
 	$pattern = $prefix . $siteId . '_*';
 
 	// `wp db tables <glob>` needs --all-tables to match beyond the base prefix scope; default (list)
 	// output is one table per line. --scope defaults are irrelevant once an explicit glob is given.
-	$out    = (string) run( 'cd {{current_path}} && {{bin/wp}} db tables ' . escapeshellarg( $pattern ) . ' --all-tables' );
+	$out    = (string) run( "cd {{current_path}} && $remoteWp db tables " . escapeshellarg( $pattern ) . ' --all-tables' );
 	$tables = array_values( array_filter( array_map( 'trim', preg_split( '/\s+/', $out ) ?: [] ) ) );
 
 	return [ $pattern, $tables ];
