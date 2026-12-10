@@ -1,5 +1,10 @@
 # deployer-db-puller
 
+> [radish-pull](https://github.com/radishconcepts/radish-pull) replaces this package. It is
+> installed once per machine instead of per project, reads the host from the existing deploy.php,
+> and also handles Laravel. Its sanitize rules are a port of `src/Sanitizer.php`. New projects
+> should use radish-pull; this package is archived once all projects have switched.
+
 A [Deployer](https://deployer.org) task that pulls a remote WordPress database into your
 **local** environment and strips personal data, so non-production copies stay GDPR-safe.
 
